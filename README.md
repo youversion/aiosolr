@@ -67,9 +67,16 @@ If you would like spellcheck suggestion turned on, pass `spellcheck=True` (defau
 await client.query(handler="my_handler", query="asdf", spellcheck=True)
 ```
 
-If `spellcheck` is `True` the query method returns a tuple with the first element being an array of
-documents and the 2nd element being an array of spellcheck suggestions. Otherwise, the query method
-returns a simple array of documents.
+To choose a Solr response writer for one query, pass `wt`.
+
+```python
+result = await client.query(query="history", wt="csv")
+print(result.data)
+```
+
+The default JSON writer populates `result.docs` and, when requested,
+`result.spelling_suggestions`. Other writers return the response body in
+`result.data` as text, or as bytes for `javabin`.
 
 You can use the `update` method to access Solr's built-in update handler like:
 
