@@ -21,6 +21,9 @@ __version__ = "5.0.2"
 
 LOGGER = logging.getLogger("aiosolr")
 
+BINARY_WRITERS = {"javabin", "cbor", "smile", "xlsx"}
+JSON_WRITERS = {"json", "geojson"}
+
 
 class SolrError(Exception):
     """Base class for exceptions in this module."""
@@ -79,7 +82,6 @@ class Response:
         return getattr(self, name, default)
 
 
-# TODO Support something other than JSON
 class Client:  # pylint: disable=too-many-instance-attributes
     """Class representing a client connection to Solr."""
 
@@ -132,20 +134,19 @@ class Client:  # pylint: disable=too-many-instance-attributes
             LOGGER.setLevel(logging.DEBUG)
             logging.getLogger("aiohttp.client").setLevel(logging.DEBUG)
 
-    def _deserialize(self, resp):
+    def _deserialize(self, resp, *, writer=None):
         """Deserialize Solr response to Python object."""
-        # TODO Handle types other than json
-        if self.response_writer == "json":
+        if (writer or self.response_writer).lower() in JSON_WRITERS:
             data = json.loads(resp.body)
         else:
             data = resp.body
         return Response(data, resp.status)
 
-    # TODO Make headers something other than a dictionary
-    # pylint: disable=dangerous-default-value
-    async def _get(self, url, *, body={}, headers={}):
+    async def _get(self, url, *, body=None, headers=None, writer=None):
         """Network request to get data from a server."""
-        if "Accept" not in headers and self.response_writer == "json":
+        writer = (writer or self.response_writer).lower()
+        headers = dict(headers or {})
+        if "Accept" not in headers and writer in JSON_WRITERS:
             headers["Accept"] = "application/json"
 
         if not self.session:
@@ -158,24 +159,28 @@ class Client:  # pylint: disable=too-many-instance-attributes
         if body:
             LOGGER.debug(body)
             headers["Content-Type"] = "application/json"
-            async with self.session.post(url, headers=headers, json=body) as response:
-                response.body = await response.text()
+            request = self.session.post(url, headers=headers, json=body)
         else:
-            async with self.session.get(url, headers=headers) as response:
-                response.body = await response.text()
+            request = self.session.get(url, headers=headers)
+
+        async with request as response:
+            response.body = (
+                await response.read() if writer in BINARY_WRITERS else await response.text()
+            )
 
         return response
 
-    # TODO Make headers something other than a dictionary
-    # pylint: disable=dangerous-default-value
-    async def _get_check_ok_deserialize(self, url, *, body={}, headers={}):
+    async def _get_check_ok_deserialize(self, url, *, body=None, headers=None, writer=None):
         """Get url, check status 200 and return deserialized data."""
-        response = await self._get(url, body=body, headers=headers)
+        writer = writer or self.response_writer
+        response = await self._get(url, body=body, headers=headers, writer=writer)
 
         if response.status != 200:
+            if writer.lower() not in JSON_WRITERS:
+                raise SolrError(str(response.body))
             msg, trace = None, None
             try:
-                error = self._deserialize(response)
+                error = self._deserialize(response, writer=writer)
                 msg = error.data.get("error", {}).get("msg", error)
                 trace = error.data.get("error", {}).get("trace")
             except BaseException:  # pylint: disable=broad-except
@@ -184,7 +189,7 @@ class Client:  # pylint: disable=too-many-instance-attributes
 
             raise SolrError(msg, trace)
 
-        return self._deserialize(response)
+        return self._deserialize(response, writer=writer)
 
     def _get_collection(self, kwargs):
         """Get the collection name from the kwargs or instance variable."""
@@ -501,49 +506,35 @@ class Client:  # pylint: disable=too-many-instance-attributes
             else:
                 kwargs["q"] = kwargs.pop("query")
 
-        if self.response_writer == "json":
-            url = f"{self.base_url}/{collection}/{handler}?wt={self.response_writer}"
+        writer = kwargs.pop("wt", None)
+        if writer is None or writer == "":
+            writer = self.response_writer
+        if not isinstance(writer, str):
+            raise SolrError("wt must be a string")
+        url = f"{self.base_url}/{collection}/{handler}?wt={urllib.parse.quote_plus(writer)}"
 
-            if kwargs.get("spellcheck"):
-                # Docs state the default SpellingQueryConverter class only handles ASCII so we
-                # need to specify spellcheck.q for Unicode support
-                # https://lucene.apache.org/solr/guide/8_6/spell-checking.html
-                kwargs["spellcheck.q"] = kwargs["q"]
-                if "spellcheck_dicts" in kwargs and "spellcheck.dictionary" not in kwargs:
-                    kwargs["spellcheck.dictionary"] = kwargs.pop("spellcheck_dicts", [])
+        if kwargs.get("spellcheck"):
+            # Docs state the default SpellingQueryConverter class only handles ASCII so we
+            # need to specify spellcheck.q for Unicode support
+            # https://lucene.apache.org/solr/guide/8_6/spell-checking.html
+            kwargs["spellcheck.q"] = kwargs["q"]
+            if "spellcheck_dicts" in kwargs and "spellcheck.dictionary" not in kwargs:
+                kwargs["spellcheck.dictionary"] = kwargs.pop("spellcheck_dicts", [])
 
-            if "prefer_local" in kwargs:
-                kwargs.pop("prefer_local")
-                url += "&shards.preference=replica.location:local"
+        if "prefer_local" in kwargs:
+            kwargs.pop("prefer_local")
+            url += "&shards.preference=replica.location:local"
 
-            if handler == "select":
-                body = self._kwargs_to_json_body(kwargs)
-                solr_response = await asyncio.wait_for(
-                    self._get(url, body=body),
-                    read_timeout if read_timeout is not None else self.read_timeout,
-                )
-            else:  # mlt handler and some others don't support params in body
-                url += self._kwargs_to_query_string(kwargs)
-                solr_response = await asyncio.wait_for(
-                    self._get(url),
-                    read_timeout if read_timeout is not None else self.read_timeout,
-                )
+        body = None
+        if handler == "select":
+            body = self._kwargs_to_json_body(kwargs)
+        else:  # mlt and some other handlers don't support params in the body
+            url += self._kwargs_to_query_string(kwargs)
 
-            if solr_response.status != 200:
-                msg, trace = None, None
-                try:
-                    error = self._deserialize(solr_response)
-                    msg = error.data.get("error", {}).get("msg", error)
-                    trace = error.data.get("error", {}).get("trace")
-                except BaseException:  # pylint: disable=broad-except
-                    # TODO Figure out all the possible exceptions and catch them instead of Base
-                    msg = str(solr_response.body)
-
-                raise SolrError(msg, trace)
-        else:
-            raise SolrError("Non json responses not yet supported.")
-
-        return self._deserialize(solr_response)
+        return await asyncio.wait_for(
+            self._get_check_ok_deserialize(url, body=body, writer=writer),
+            read_timeout if read_timeout is not None else self.read_timeout,
+        )
 
     async def update(
         self,
