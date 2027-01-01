@@ -74,9 +74,12 @@ result = await client.query(query="history", wt="csv")
 print(result.data)
 ```
 
-The default JSON writer populates `result.docs` and, when requested,
-`result.spelling_suggestions`. Other writers return the response body in
-`result.data` as text, or as bytes for `javabin`.
+Pass a string for `wt`. The default `json` writer and `geojson` return parsed
+data in `result.data`. When present, Solr documents and spelling suggestions
+are available in `result.docs` and `result.spelling_suggestions`.
+For `javabin`, `cbor`, `smile`, and `xlsx`, `result.data` contains the original
+bytes. Other writers return text. The client matches these writer names
+case-insensitively and sends the supplied name to Solr unchanged.
 
 You can use the `update` method to access Solr's built-in update handler like:
 

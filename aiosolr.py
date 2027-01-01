@@ -21,6 +21,9 @@ __version__ = "5.0.2"
 
 LOGGER = logging.getLogger("aiosolr")
 
+BINARY_WRITERS = {"javabin", "cbor", "smile", "xlsx"}
+JSON_WRITERS = {"json", "geojson"}
+
 
 class SolrError(Exception):
     """Base class for exceptions in this module."""
@@ -133,7 +136,7 @@ class Client:  # pylint: disable=too-many-instance-attributes
 
     def _deserialize(self, resp, *, writer=None):
         """Deserialize Solr response to Python object."""
-        if (writer or self.response_writer) == "json":
+        if (writer or self.response_writer).lower() in JSON_WRITERS:
             data = json.loads(resp.body)
         else:
             data = resp.body
@@ -141,9 +144,9 @@ class Client:  # pylint: disable=too-many-instance-attributes
 
     async def _get(self, url, *, body=None, headers=None, writer=None):
         """Network request to get data from a server."""
-        writer = writer or self.response_writer
+        writer = (writer or self.response_writer).lower()
         headers = dict(headers or {})
-        if "Accept" not in headers and writer == "json":
+        if "Accept" not in headers and writer in JSON_WRITERS:
             headers["Accept"] = "application/json"
 
         if not self.session:
@@ -161,7 +164,9 @@ class Client:  # pylint: disable=too-many-instance-attributes
             request = self.session.get(url, headers=headers)
 
         async with request as response:
-            response.body = await response.read() if writer == "javabin" else await response.text()
+            response.body = (
+                await response.read() if writer in BINARY_WRITERS else await response.text()
+            )
 
         return response
 
@@ -171,7 +176,7 @@ class Client:  # pylint: disable=too-many-instance-attributes
         response = await self._get(url, body=body, headers=headers, writer=writer)
 
         if response.status != 200:
-            if writer != "json":
+            if writer.lower() not in JSON_WRITERS:
                 raise SolrError(str(response.body))
             msg, trace = None, None
             try:
@@ -501,7 +506,11 @@ class Client:  # pylint: disable=too-many-instance-attributes
             else:
                 kwargs["q"] = kwargs.pop("query")
 
-        writer = kwargs.pop("wt", None) or self.response_writer
+        writer = kwargs.pop("wt", None)
+        if writer is None or writer == "":
+            writer = self.response_writer
+        if not isinstance(writer, str):
+            raise SolrError("wt must be a string")
         url = f"{self.base_url}/{collection}/{handler}?wt={urllib.parse.quote_plus(writer)}"
 
         if kwargs.get("spellcheck"):
